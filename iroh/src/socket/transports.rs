@@ -683,6 +683,16 @@ impl NetworkChangeSender {
         }
     }
 
+    /// Forces all relay connections to reconnect.
+    ///
+    /// Used after standby: while the machine slept the relay server dropped every
+    /// session, so the existing connections are dead and must be re-established.
+    pub(crate) fn force_relay_reconnect(&self) {
+        for relay in &self.relay {
+            relay.force_reconnect();
+        }
+    }
+
     /// Rebinds underlying connections, if necessary.
     pub(crate) fn rebind(&self) -> std::io::Result<()> {
         let mut res = Ok(());

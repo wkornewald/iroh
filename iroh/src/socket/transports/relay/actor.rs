@@ -165,6 +165,11 @@ enum ActiveRelayMessage {
     /// connection uses a local socket with an IP address not in this list the server will
     /// always re-connect.
     CheckConnection { local_ips: Vec<IpAddr> },
+    /// Forces the connection to be re-established.
+    ///
+    /// Used after standby: while the machine slept the relay server dropped the session,
+    /// so the existing connection is dead and must be re-opened.
+    ForceReconnect,
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
     #[cfg(test)]
@@ -229,6 +234,8 @@ enum RunError {
     SendTimeout,
     #[error("Ping timeout")]
     PingTimeout,
+    #[error("Standby detected, reconnecting")]
+    Standby,
     #[error("Local IP no longer valid")]
     LocalIpInvalid,
     #[error("No local address")]
@@ -487,6 +494,8 @@ impl ActiveRelayActor {
                             self.set_home_relay(is_home);
                         }
                         ActiveRelayMessage::CheckConnection { .. } => {}
+                        // Already dialing: the fresh connection is the recovery.
+                        ActiveRelayMessage::ForceReconnect => {}
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             sender.send(None).ok();
@@ -631,6 +640,9 @@ impl ActiveRelayActor {
                                 None => break Err(e!(RunError::LocalAddrMissing)),
                             }
                         }
+                        // The relay server dropped the session while the machine slept:
+                        // treat the connection as lost so it is re-established immediately.
+                        ActiveRelayMessage::ForceReconnect => break Err(e!(RunError::Standby)),
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             let addr = client_stream.local_addr();
@@ -875,6 +887,11 @@ pub(super) enum RelayActorMessage {
     /// Sent after a major network change to detect broken connections faster
     /// using RTT-based timeouts instead of the default 5s ping timeout.
     CheckConnectionAfterNetworkChange,
+    /// Force all relay connections to reconnect.
+    ///
+    /// Sent after standby: while the machine slept the relay server dropped every
+    /// session, so the existing connections are dead and must be re-established.
+    ForceReconnect,
 }
 
 #[derive(Debug, Clone)]
@@ -1124,6 +1141,9 @@ impl RelayActor {
             RelayActorMessage::CheckConnectionAfterNetworkChange => {
                 self.check_connection_after_network_change().await;
             }
+            RelayActorMessage::ForceReconnect => {
+                self.force_reconnect_all().await;
+            }
         }
     }
 
@@ -1320,6 +1340,24 @@ impl RelayActor {
     /// Triggers an immediate health check on all relay connections after a network change.
     async fn check_connection_after_network_change(&mut self) {
         self.send_check_connection().await;
+    }
+
+    /// Forces all active relay connections to reconnect.
+    ///
+    /// Used after standby: while the machine slept the relay server dropped every
+    /// session, so each connection must be re-established.  The held (home) relay
+    /// reconnects immediately; the others reconnect as well and idle-close again.
+    async fn force_reconnect_all(&self) {
+        let send_futs = self.active_relays.values().map(|handle| {
+            async move {
+                handle
+                    .inbox_addr
+                    .send(ActiveRelayMessage::ForceReconnect)
+                    .await
+                    .ok();
+            }
+        });
+        n0_future::join_all(send_futs).await;
     }
 
     /// Closes the relay connections not originating from a local IP address.
@@ -1668,6 +1706,67 @@ mod tests {
 
         // Echo should still work.
         info!("third echo");
+        send_recv_echo(
+            hello_send_item.clone(),
+            &send_datagram_tx,
+            &mut datagram_recv_rx,
+        )
+        .await?;
+
+        // Shut down the actor.
+        cancel_token.cancel();
+        task.await.std_context("wait for task to finish")?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_active_relay_force_reconnect() -> Result {
+        let (_relay_map, relay_url, _server) = test_utils::run_relay_server().await?;
+        let (peer_endpoint, _echo_endpoint_task) = start_echo_endpoint(relay_url.clone());
+
+        let secret_key = SecretKey::from_bytes(&[3u8; 32]);
+        let (datagram_recv_tx, mut datagram_recv_rx) = mpsc::channel(16);
+        let (send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
+        let (_prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
+        let (inbox_tx, inbox_rx) = mpsc::channel(16);
+        let cancel_token = CancellationToken::new();
+        let task = start_active_relay_actor(
+            secret_key,
+            cancel_token.clone(),
+            relay_url.clone(),
+            prio_inbox_rx,
+            inbox_rx,
+            send_datagram_rx,
+            datagram_recv_tx.clone(),
+            info_span!("actor-under-test"),
+        );
+
+        // Send a datagram to our echo endpoint to establish the connection.
+        let hello_send_item = RelaySendItem {
+            remote_endpoint: peer_endpoint,
+            url: relay_url.clone(),
+            datagrams: Datagrams::from(b"hello"),
+        };
+        send_recv_echo(
+            hello_send_item.clone(),
+            &send_datagram_tx,
+            &mut datagram_recv_rx,
+        )
+        .await?;
+
+        // Force a reconnect, as the relay actor does after standby when the relay
+        // server has dropped the session.
+        inbox_tx
+            .send(ActiveRelayMessage::ForceReconnect)
+            .await
+            .std_context("send force reconnect msg")?;
+
+        // Give the actor time to re-establish the connection.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Echo should still work on the re-established connection.
         send_recv_echo(
             hello_send_item.clone(),
             &send_datagram_tx,

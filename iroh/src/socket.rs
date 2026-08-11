@@ -1601,13 +1601,22 @@ impl Actor {
                         self.sock.metrics.socket.actor_tick_other.inc();
                         continue;
                     };
-                    let is_major = state.is_major_change(&current_netmon_state);
+                    // The netmon actor sets `last_unsuspend` when it detects the
+                    // machine came out of sleep.  The relay server dropped every
+                    // session while we slept, so force the relay connections to
+                    // reconnect and treat the wakeup as a major network change.
+                    let unsuspended = state.last_unsuspend.is_some();
+                    let is_major = state.is_major_change(&current_netmon_state) || unsuspended;
                     event!(
                         target: "iroh::_events::link_change",
                         Level::DEBUG,
                         ?state,
-                        is_major
+                        is_major,
+                        unsuspended
                     );
+                    if unsuspended {
+                        self.transports_network_change.force_relay_reconnect();
+                    }
                     current_netmon_state = state;
                     self.sock.metrics.socket.actor_link_change.inc();
                     self.handle_network_change(is_major);

@@ -234,6 +234,14 @@ impl RelayNetworkChangeSender {
         self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange);
     }
 
+    /// Forces all relay connections to reconnect.
+    ///
+    /// Used after standby: while the machine slept the relay server dropped every
+    /// session, so the existing connections are dead and must be re-established.
+    pub(super) fn force_reconnect(&self) {
+        self.send_relay_actor(RelayActorMessage::ForceReconnect);
+    }
+
     pub(super) fn rebind(&self) -> io::Result<()> {
         self.send_relay_actor(RelayActorMessage::MaybeCloseRelaysOnRebind);
 
